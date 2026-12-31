@@ -24,6 +24,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/meshery/meshery/server/models"
 	"github.com/meshery/meshery/server/models/httputil"
+	"github.com/meshery/meshkit/database"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1478,4 +1479,184 @@ func TestJSONToMap(t *testing.T) {
 	if got, err = h.jsonToMap(`{"a":null}`); err == nil || got != nil {
 		t.Fatalf("object with null value: expected nil map and error, got %v, %v", got, err)
 	}
+}
+
+func TestLoadTestHandler_PreservesProviderStatusAndRetryAfter(t *testing.T) {
+	testUUID := uuid.Must(uuid.NewV4()).String()
+
+	t.Run("stubbed provider errors", func(t *testing.T) {
+		h := &Handler{log: newTestLogger(t)}
+		cases := []struct {
+			name           string
+			err            error
+			wantStatus     int
+			wantRetryAfter string
+		}{
+			{
+				name:       "unauthorized",
+				err:        httputil.WithProviderStatus(fmt.Errorf("unauthorized"), http.StatusUnauthorized),
+				wantStatus: http.StatusUnauthorized,
+			},
+			{
+				name:       "forbidden",
+				err:        httputil.WithProviderStatus(fmt.Errorf("forbidden"), http.StatusForbidden),
+				wantStatus: http.StatusForbidden,
+			},
+			{
+				name:           "rate limited with retry-after",
+				err:            httputil.WithProviderRetryAfter(httputil.WithProviderStatus(fmt.Errorf("rate limited"), http.StatusTooManyRequests), "9"),
+				wantStatus:     http.StatusTooManyRequests,
+				wantRetryAfter: "9",
+			},
+			{
+				name:           "rate limited without retry-after uses default",
+				err:            httputil.WithProviderStatus(fmt.Errorf("rate limited"), http.StatusTooManyRequests),
+				wantStatus:     http.StatusTooManyRequests,
+				wantRetryAfter: "1",
+			},
+			{
+				name:       "bad gateway",
+				err:        httputil.WithProviderStatus(fmt.Errorf("bad gateway"), http.StatusBadGateway),
+				wantStatus: http.StatusBadGateway,
+			},
+			{
+				name:       "untagged error falls back to 500",
+				err:        fmt.Errorf("unexpected backend failure"),
+				wantStatus: http.StatusInternalServerError,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				provider := &errorLoadTestProvider{
+					DefaultLocalProvider: &models.DefaultLocalProvider{},
+					err:                  tc.err,
+				}
+				req := httptest.NewRequest(http.MethodGet, "/api/user/performance/profiles/"+testUUID+"/run?name=test&url=http://example.com", nil)
+				req = mux.SetURLVars(req, map[string]string{"id": testUUID})
+				rec := httptest.NewRecorder()
+
+				h.LoadTestHandler(rec, req, nil, nil, provider)
+
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if got := rec.Header().Get("Retry-After"); got != tc.wantRetryAfter {
+					t.Errorf("Retry-After = %q, want %q", got, tc.wantRetryAfter)
+				}
+				var body struct {
+					Code string `json:"code"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				assert.Equal(t, ErrFetchProfileCode, body.Code)
+			})
+		}
+	})
+
+	t.Run("remote provider end-to-end", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			remoteStatus   int
+			remoteRetry    string
+			wantRetryAfter string
+		}{
+			{
+				name:           "429 preserves status and retry-after",
+				remoteStatus:   http.StatusTooManyRequests,
+				remoteRetry:    "17",
+				wantRetryAfter: "17",
+			},
+			{
+				name:         "503 preserves status",
+				remoteStatus: http.StatusServiceUnavailable,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.remoteRetry != "" {
+						w.Header().Set("Retry-After", tc.remoteRetry)
+					}
+					w.WriteHeader(tc.remoteStatus)
+					_, _ = w.Write([]byte(`{"error":"upstream failure"}`))
+				}))
+				defer srv.Close()
+
+				h := &Handler{log: newTestLogger(t)}
+				remote := &models.RemoteProvider{
+					ProviderProperties: models.ProviderProperties{
+						ProviderName: "Meshery",
+						ProviderType: models.RemoteProviderType,
+						Capabilities: models.Capabilities{
+							{Feature: models.PersistPerformanceProfiles, Endpoint: "/api/user/performance/profiles"},
+						},
+					},
+					RemoteProviderURL: srv.URL,
+					TokenStore:        make(map[string]string),
+					Log:               h.log,
+				}
+
+				req := httptest.NewRequest(http.MethodGet, "/api/user/performance/profiles/"+testUUID+"/run?name=test&url=http://example.com", nil)
+				req.AddCookie(&http.Cookie{Name: models.TokenCookieName, Value: "test-token"})
+				req = mux.SetURLVars(req, map[string]string{"id": testUUID})
+				rec := httptest.NewRecorder()
+
+				h.LoadTestHandler(rec, req, nil, nil, remote)
+
+				if rec.Code != tc.remoteStatus {
+					t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.remoteStatus, rec.Body.String())
+				}
+				if got := rec.Header().Get("Retry-After"); got != tc.wantRetryAfter {
+					t.Errorf("Retry-After = %q, want %q", got, tc.wantRetryAfter)
+				}
+				var body struct {
+					Code string `json:"code"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				assert.Equal(t, ErrFetchProfileCode, body.Code)
+			})
+		}
+	})
+
+	t.Run("local provider distinguishes not found vs db failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			closeDB    bool
+			wantStatus int
+			wantCode   string
+		}{
+			{"missing profile returns 404", false, http.StatusNotFound, models.ErrResultNotFoundCode},
+			{"closed db returns 500", true, http.StatusInternalServerError, ErrFetchProfileCode},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := database.New(database.Options{Engine: database.SQLITE, Filename: t.TempDir() + "/perf.db"})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = db.DBClose() })
+				require.NoError(t, db.AutoMigrate(&models.PerformanceProfile{}))
+				if tc.closeDB {
+					require.NoError(t, db.DBClose())
+				}
+
+				h := &Handler{log: newTestLogger(t)}
+				provider := &models.DefaultLocalProvider{
+					PerformanceProfilesPersister: &models.PerformanceProfilePersister{DB: &db},
+					GenericPersister:             &db,
+				}
+
+				req := httptest.NewRequest(http.MethodGet, "/api/user/performance/profiles/"+testUUID+"/run?name=test&url=http://example.com", nil)
+				req = mux.SetURLVars(req, map[string]string{"id": testUUID})
+				rec := httptest.NewRecorder()
+
+				h.LoadTestHandler(rec, req, nil, nil, provider)
+
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				var body struct {
+					Code string `json:"code"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				assert.Equal(t, tc.wantCode, body.Code)
+			})
+		}
+	})
 }

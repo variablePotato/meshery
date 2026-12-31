@@ -652,3 +652,97 @@ func TestSavePerformanceProfileHandler_BodyExceedsLimit_ReturnsRequestEntityTooL
 		t.Error("provider.SavePerformanceProfile must NOT be called when body exceeds maxBodyLimit")
 	}
 }
+
+func TestPerformanceProfileHandlers_ForwardProviderRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	defer srv.Close()
+
+	h := newTestHandler(t, map[string]models.Provider{}, "")
+	remote := &models.RemoteProvider{
+		ProviderProperties: models.ProviderProperties{
+			ProviderName: "Meshery",
+			ProviderType: models.RemoteProviderType,
+			Capabilities: models.Capabilities{
+				{Feature: models.PersistPerformanceProfiles, Endpoint: "/api/user/performance/profiles"},
+			},
+		},
+		RemoteProviderURL: srv.URL,
+		TokenStore:        make(map[string]string),
+		Log:               h.log,
+	}
+
+	profileID := "abcdefab-abcd-abcd-abcd-abcdefabcdef"
+	user := &models.User{ID: uuid.Must(uuid.NewV4())}
+
+	withToken := func(req *http.Request) *http.Request {
+		req.AddCookie(&http.Cookie{Name: models.TokenCookieName, Value: "test-token"})
+		return req.WithContext(context.WithValue(req.Context(), models.TokenCtxKey, "test-token"))
+	}
+
+	cases := []struct {
+		name     string
+		call     func(rw http.ResponseWriter)
+		wantCode string
+	}{
+		{
+			name: "SavePerformanceProfileHandler",
+			call: func(rw http.ResponseWriter) {
+				req := withToken(httptest.NewRequest(http.MethodPost, "/api/user/performance/profiles", strings.NewReader(`{"name":"test-profile"}`)))
+				h.SavePerformanceProfileHandler(rw, req, nil, user, remote)
+			},
+			wantCode: ErrFailToSaveCode,
+		},
+		{
+			name: "GetPerformanceProfilesHandler",
+			call: func(rw http.ResponseWriter) {
+				req := withToken(httptest.NewRequest(http.MethodGet, "/api/user/performance/profiles", nil))
+				h.GetPerformanceProfilesHandler(rw, req, nil, user, remote)
+			},
+			wantCode: ErrFetchProfilesCode,
+		},
+		{
+			name: "GetPerformanceProfileHandler",
+			call: func(rw http.ResponseWriter) {
+				req := withToken(httptest.NewRequest(http.MethodGet, "/api/user/performance/profiles/"+profileID, nil))
+				req = mux.SetURLVars(req, map[string]string{"performanceProfileId": profileID})
+				h.GetPerformanceProfileHandler(rw, req, nil, user, remote)
+			},
+			wantCode: ErrFetchProfileCode,
+		},
+		{
+			name: "DeletePerformanceProfileHandler",
+			call: func(rw http.ResponseWriter) {
+				req := withToken(httptest.NewRequest(http.MethodDelete, "/api/user/performance/profiles/"+profileID, nil))
+				req = mux.SetURLVars(req, map[string]string{"performanceProfileId": profileID})
+				h.DeletePerformanceProfileHandler(rw, req, nil, user, remote)
+			},
+			wantCode: ErrFailToDeleteCode,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tc.call(rec)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429; body: %s", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Retry-After"); got != "17" {
+				t.Errorf("Retry-After = %q, want 17", got)
+			}
+			var body struct {
+				Code string `json:"code"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("failed to decode JSON response: %v; body: %s", err, rec.Body.String())
+			}
+			if body.Code != tc.wantCode {
+				t.Errorf("code = %q, want %q", body.Code, tc.wantCode)
+			}
+		})
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/meshery/meshery/server/helpers"
 	"github.com/meshery/meshery/server/helpers/utils"
 	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshery/server/models/httputil"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	pkgerrors "github.com/pkg/errors"
 	"gorm.io/gorm"
@@ -333,7 +334,7 @@ func (h *Handler) LoadTestHandler(w http.ResponseWriter, req *http.Request, pref
 		if h != nil && h.log != nil {
 			h.log.Error(err)
 		}
-		writeMeshkitError(w, ErrFetchProfile(err), http.StatusInternalServerError)
+		writeMeshkitError(w, httputil.PreserveProviderResponseMetadata(ErrFetchProfile(err), err), providerStatusOrInternal(err))
 		return
 	}
 

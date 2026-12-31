@@ -11,6 +11,7 @@ import (
 	"github.com/gofrs/uuid"
 	"github.com/gorilla/mux"
 	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshery/server/models/httputil"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"gorm.io/gorm"
 )
@@ -95,10 +96,11 @@ func (h *Handler) SavePerformanceProfileHandler(
 	if err != nil {
 		obj := "performance profile"
 		// fail to save performance profile
+		saveErr := httputil.PreserveProviderResponseMetadata(ErrFailToSave(err, obj), err)
 		if h != nil && h.log != nil {
-			h.log.Error(ErrFailToSave(err, obj))
+			h.log.Error(saveErr)
 		}
-		writeMeshkitError(rw, ErrFailToSave(err, obj), providerStatusOrInternal(err))
+		writeMeshkitError(rw, saveErr, providerStatusOrInternal(err))
 		return
 	}
 
@@ -140,7 +142,7 @@ func (h *Handler) GetPerformanceProfilesHandler(
 			writeMeshkitError(rw, err, http.StatusBadRequest)
 			return
 		}
-		fetchErr := ErrFetchProfiles(err)
+		fetchErr := httputil.PreserveProviderResponseMetadata(ErrFetchProfiles(err), err)
 		if h != nil && h.log != nil {
 			h.log.Error(fetchErr)
 		}
@@ -196,13 +198,14 @@ func (h *Handler) DeletePerformanceProfileHandler(
 		}
 
 		// fail to delete performance profile
+		deleteErr := httputil.PreserveProviderResponseMetadata(ErrFailToDelete(err, obj), err)
 		if h != nil && h.log != nil {
-			h.log.Error(ErrFailToDelete(err, obj))
+			h.log.Error(deleteErr)
 		}
 		// Keep the status a remote provider returned (403, 409, ...) and fall
 		// back to 500 only when the failure carries none, as the other delete
 		// handlers do.
-		writeMeshkitError(rw, ErrFailToDelete(err, obj), providerStatusOrInternal(err))
+		writeMeshkitError(rw, deleteErr, providerStatusOrInternal(err))
 		return
 	}
 
@@ -253,7 +256,7 @@ func (h *Handler) GetPerformanceProfileHandler(
 			return
 		}
 
-		fetchErr := ErrFetchProfile(err)
+		fetchErr := httputil.PreserveProviderResponseMetadata(ErrFetchProfile(err), err)
 		if h != nil && h.log != nil {
 			h.log.Error(fetchErr)
 		}
