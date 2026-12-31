@@ -1380,3 +1380,57 @@ func TestGetBoardStatCalculation(t *testing.T) {
 		}
 	}
 }
+
+func TestGrafanaClientQueryError(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		wantMsg string
+	}{
+		{
+			name:    "400 Prometheus bad_data error",
+			err:     &apiError{StatusCode: http.StatusBadRequest, Body: `{"status":"error","errorType":"bad_data","error":"parse error: unclosed left parenthesis"}`},
+			wantMsg: "parse error: unclosed left parenthesis",
+		},
+		{
+			name:    "422 Prometheus execution error",
+			err:     &apiError{StatusCode: http.StatusUnprocessableEntity, Body: `{"status":"error","errorType":"execution","error":"found duplicate series"}`},
+			wantMsg: "found duplicate series",
+		},
+		{
+			name: "400 missing errorType returns nil",
+			err:  &apiError{StatusCode: http.StatusBadRequest, Body: `{"status":"error","error":"parse error"}`},
+		},
+		{
+			name: "400 non-Prometheus body returns nil",
+			err:  &apiError{StatusCode: http.StatusBadRequest, Body: `{"message":"bad request"}`},
+		},
+		{
+			name: "503 with Prometheus JSON returns nil",
+			err:  &apiError{StatusCode: http.StatusServiceUnavailable, Body: `{"status":"error","errorType":"timeout","error":"query timed out"}`},
+		},
+		{
+			name: "403 returns nil",
+			err:  &apiError{StatusCode: http.StatusForbidden, Body: `{"status":"error","errorType":"bad_data","error":"forbidden"}`},
+		},
+		{
+			name: "non-api error returns nil",
+			err:  errors.New("dial tcp: connection refused"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := QueryError(tc.err)
+			if tc.wantMsg == "" {
+				if got != nil {
+					t.Fatalf("QueryError() = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil || got.Error() != tc.wantMsg {
+				t.Fatalf("QueryError() = %v, want %q", got, tc.wantMsg)
+			}
+		})
+	}
+}

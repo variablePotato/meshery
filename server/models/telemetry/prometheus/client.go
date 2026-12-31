@@ -125,18 +125,13 @@ func StatusCode(err error) int {
 // when err is any other failure, such as a 400 from a proxy or TLS listener.
 func QueryError(err error) error {
 	var apiErr *apiError
-	if !errors.As(err, &apiErr) || (apiErr.StatusCode != http.StatusBadRequest && apiErr.StatusCode != http.StatusUnprocessableEntity) {
+	if !errors.As(err, &apiErr) {
 		return nil
 	}
-	var resp struct {
-		Status    string `json:"status"`
-		ErrorType string `json:"errorType"`
-		Error     string `json:"error"`
-	}
-	if json.Unmarshal([]byte(apiErr.Body), &resp) != nil || resp.Status != "error" || resp.ErrorType == "" || resp.Error == "" {
+	message := telemetry.PrometheusQueryError(apiErr.StatusCode, apiErr.Body)
+	if message == nil {
 		return nil
 	}
-	message := errors.New(resp.Error)
 	var fallback *queryFallbackError
 	if errors.As(err, &fallback) {
 		return &queryFallbackError{cause: message}

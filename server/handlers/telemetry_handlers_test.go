@@ -694,13 +694,23 @@ func TestGrafanaTelemetryQueryRange_SurfacesResolvedDatasourceRetryError(t *test
 		name           string
 		retryCode      int
 		retryBody      string
+		wantStatus     int
 		wantCode       string
 		wantBatchError string
 	}{
 		{
 			name:           "400 PromQL error",
 			retryCode:      http.StatusBadRequest,
+			retryBody:      `{"status":"error","errorType":"bad_data","error":"parse error"}`,
+			wantStatus:     http.StatusBadRequest,
+			wantCode:       ErrTelemetryPrometheusQueryCode,
+			wantBatchError: "Prometheus rejected the query: parse error",
+		},
+		{
+			name:           "400 without errorType",
+			retryCode:      http.StatusBadRequest,
 			retryBody:      `{"status":"error","error":"parse error"}`,
+			wantStatus:     http.StatusBadGateway,
 			wantCode:       ErrTelemetryGrafanaCode,
 			wantBatchError: "parse error",
 		},
@@ -708,6 +718,7 @@ func TestGrafanaTelemetryQueryRange_SurfacesResolvedDatasourceRetryError(t *test
 			name:           "403 forbidden",
 			retryCode:      http.StatusForbidden,
 			retryBody:      `{"message":"permission denied"}`,
+			wantStatus:     http.StatusBadGateway,
 			wantCode:       ErrTelemetryGrafanaAuthCode,
 			wantBatchError: "permission denied",
 		},
@@ -749,8 +760,8 @@ func TestGrafanaTelemetryQueryRange_SurfacesResolvedDatasourceRetryError(t *test
 			rec := httptest.NewRecorder()
 			h.GrafanaTelemetryQueryRangeHandler(rec, req, nil, nil, provider)
 
-			if rec.Code != http.StatusBadGateway {
-				t.Fatalf("single query status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("single query status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
 			}
 			var singleResp struct {
 				Code string `json:"code"`
@@ -783,6 +794,130 @@ func TestGrafanaTelemetryQueryRange_SurfacesResolvedDatasourceRetryError(t *test
 			}
 			if strings.Contains(batchResp.Results[0].Error, "was not found") || !strings.Contains(batchResp.Results[0].Error, tc.wantBatchError) {
 				t.Errorf("batch result error = %q, want error containing %q (and not datasource-not-found)", batchResp.Results[0].Error, tc.wantBatchError)
+			}
+		})
+	}
+}
+
+func TestGrafanaTelemetryQueryHandlers_ClassifyUpstreamErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+		wantCode   string
+		wantError  string
+	}{
+		{
+			name:       "invalid query",
+			status:     http.StatusBadRequest,
+			body:       `{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": 1:7: parse error: unclosed left parenthesis"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrTelemetryPrometheusQueryCode,
+			wantError:  `Prometheus rejected the query: invalid parameter "query": 1:7: parse error: unclosed left parenthesis`,
+		},
+		{
+			name:       "query that cannot be executed",
+			status:     http.StatusUnprocessableEntity,
+			body:       `{"status":"error","errorType":"execution","error":"found duplicate series for the match group"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrTelemetryPrometheusQueryCode,
+			wantError:  "Prometheus rejected the query: found duplicate series for the match group",
+		},
+		{
+			name:       "400 that is not from the query API",
+			status:     http.StatusBadRequest,
+			body:       `{"message":"bad request"}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrTelemetryGrafanaCode,
+			wantError:  "Grafana telemetry request failed during datasource query",
+		},
+		{
+			name:       "400 without errorType",
+			status:     http.StatusBadRequest,
+			body:       `{"status":"error","error":"bad request"}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrTelemetryGrafanaCode,
+			wantError:  "Grafana telemetry request failed during datasource query",
+		},
+		{
+			name:       "422 without errorType",
+			status:     http.StatusUnprocessableEntity,
+			body:       `{"status":"error","error":"unprocessable entity"}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrTelemetryGrafanaCode,
+			wantError:  "Grafana telemetry request failed during datasource query",
+		},
+		{
+			name:       "rejected credential",
+			status:     http.StatusUnauthorized,
+			body:       "Unauthorized",
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrTelemetryGrafanaAuthCode,
+			wantError:  "Grafana rejected the connection's credential",
+		},
+		{
+			name:       "query timeout",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"status":"error","errorType":"timeout","error":"query timed out in expression evaluation"}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrTelemetryGrafanaCode,
+			wantError:  "Grafana telemetry request failed during datasource query",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			grafanaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer grafanaSrv.Close()
+
+			connID := uuid.Must(uuid.NewV4())
+			provider := newTelemetrySpyProvider()
+			provider.getConnectionFn = func(_ string, _ core.Uuid) (*connections.Connection, int, error) {
+				return &connections.Connection{
+					ID:       connID,
+					Name:     "test-grafana",
+					Kind:     "grafana",
+					Status:   connections.CONNECTED,
+					Metadata: core.Map{"url": grafanaSrv.URL},
+				}, http.StatusOK, nil
+			}
+			h := &Handler{log: newTestLogger(t)}
+			vars := map[string]string{"connectionID": connID.String()}
+
+			req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/api/telemetry/grafana/"+connID.String()+"/query_range?ds=abc123&query=sum(up&start=1&end=2&step=15", nil), vars)
+			rec := httptest.NewRecorder()
+			h.GrafanaTelemetryQueryRangeHandler(rec, req, nil, nil, provider)
+
+			var resp struct {
+				Code  string `json:"code"`
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("query_range: decode response: %v (body=%s)", err, rec.Body.String())
+			}
+			if rec.Code != tc.wantStatus || resp.Code != tc.wantCode {
+				t.Errorf("query_range: got %d %s, want %d %s", rec.Code, resp.Code, tc.wantStatus, tc.wantCode)
+			}
+			if resp.Error != tc.wantError {
+				t.Errorf("query_range: error = %q, want %q", resp.Error, tc.wantError)
+			}
+
+			batchReq := mux.SetURLVars(httptest.NewRequest(http.MethodPost, "/api/telemetry/grafana/"+connID.String()+"/query_range_batch", strings.NewReader(`{"start":"1","end":"2","step":"15","queries":[{"id":"a","ds":"abc123","query":"sum(up"}]}`)), vars)
+			batchRec := httptest.NewRecorder()
+			h.GrafanaTelemetryQueryRangeBatchHandler(batchRec, batchReq, nil, nil, provider)
+
+			var batchResp struct {
+				Results []grafanaBatchResultItem `json:"results"`
+			}
+			if err := json.Unmarshal(batchRec.Body.Bytes(), &batchResp); err != nil {
+				t.Fatalf("query_range_batch: decode response: %v (body=%s)", err, batchRec.Body.String())
+			}
+			if batchRec.Code != http.StatusOK || len(batchResp.Results) != 1 || !strings.Contains(batchResp.Results[0].Error, tc.wantError) {
+				t.Errorf("query_range_batch: got %d %+v, want one result with error %q", batchRec.Code, batchResp.Results, tc.wantError)
 			}
 		})
 	}

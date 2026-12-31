@@ -116,6 +116,17 @@ func StatusCode(err error) int {
 	return 0
 }
 
+// QueryError returns the message Prometheus gave for rejecting a query proxied
+// through Grafana, or nil when err is any other failure (such as a 400 from
+// Grafana itself or an upstream auth/transport error).
+func QueryError(err error) error {
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) {
+		return nil
+	}
+	return telemetry.PrometheusQueryError(apiErr.StatusCode, apiErr.Body)
+}
+
 // do issues a request against the Grafana API and returns the response body.
 // Non-2xx responses are surfaced as *apiError carrying the status and a trimmed body.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, responseLimit int) ([]byte, error) {

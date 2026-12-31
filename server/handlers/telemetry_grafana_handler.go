@@ -494,6 +494,9 @@ func grafanaQueryError(err error, dsRef string) (int, error) {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return http.StatusBadGateway, ErrTelemetryGrafanaAuth(err)
 	}
+	if queryErr := grafana.QueryError(err); queryErr != nil {
+		return http.StatusBadRequest, ErrTelemetryPrometheusQuery(queryErr)
+	}
 	return http.StatusBadGateway, ErrTelemetryGrafana(err, "datasource query")
 }
 

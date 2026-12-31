@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 )
 
 // MaxResponseSize bounds the upstream data accepted for one telemetry result.
@@ -38,4 +39,22 @@ func ReadBodyLimit(body io.Reader, limit int) ([]byte, error) {
 func IsJSONObject(body []byte) bool {
 	trimmed := bytes.TrimSpace(body)
 	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(body)
+}
+
+// PrometheusQueryError extracts the upstream error message when an HTTP 400 or
+// 422 response carries a Prometheus API error payload (status == "error" with
+// non-empty errorType and error), and returns nil otherwise.
+func PrometheusQueryError(statusCode int, body string) error {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusUnprocessableEntity {
+		return nil
+	}
+	var resp struct {
+		Status    string `json:"status"`
+		ErrorType string `json:"errorType"`
+		Error     string `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &resp) != nil || resp.Status != "error" || resp.ErrorType == "" || resp.Error == "" {
+		return nil
+	}
+	return errors.New(resp.Error)
 }
